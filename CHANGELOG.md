@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.6
+
+- **Mission enemies get marked.** While a mission runs, every ped the mission owns that isn't on
+  your side is marked, even before the fight starts (mission enemies often get their weapons and
+  hostility only then, so the mod used to see nobody, as in "Check Out" outside the hotel).
+- Hostility is now checked both ways: how a ped treats you, and how the game makes you treat it.
+- **Block Close Spawns never stalls a mission.** It no longer removes or kills peds a running
+  mission owns; the mission spawns them because it needs them. If spawns keep coming anyway
+  (8 blocked in 20 seconds), blocking pauses for 2 minutes and tells you.
+- The mod's log now notes when a mission starts or ends, and gives a short scan summary every
+  10 seconds, to help with bug reports.
+
 ## v0.2.5
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

@@ -1,4 +1,4 @@
-//! Enemy Marker (`enemy-marker` v0.2.3): scans and marks nearby hostile enemies,
+//! Enemy Marker (`enemy-marker` v0.2.6): scans and marks nearby hostile enemies,
 //! cops/law enforcement, gang members, and guard/K9 attack dogs with color-coded
 //! minimap blips and universal 3D-projected Scaleform overhead markers (works on
 //! Darner, LARP, AND VIctory — zero `scene3d` requirement, visible through cover
@@ -135,6 +135,18 @@ const NATIVE_IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
 /// `(Handle ped, i32 taskType) -> bool` (`game_scarlett_master.exe` RVA `0x044BEC30`):
 /// true when `taskType` is currently active in the ped's `CQueriableInterface`.
 const NATIVE_GET_IS_TASK_ACTIVE: u64 = 0x3855_BEAA_4F89_FCCE;
+
+/// `() -> bool` (`game_scarlett_master.exe` handler RVA `0x03E86CF0`): `GET_MISSION_FLAG`, the
+/// flag `SET_MISSION_FLAG` (`0xA57D0A7C46C570F5`, RVA `0x03E90E40`) sets while a mission runs
+/// (both read and write the same byte).
+const NATIVE_GET_MISSION_FLAG: u64 = 0xDDDB_538E_4C47_4272;
+
+/// Close-spawn blocks in a row that mean "a script keeps spawning these" (a mission waiting for
+/// them): after `RUNAWAY_BLOCKS` blocks within `RUNAWAY_WINDOW_MS`, blocking pauses for
+/// `RUNAWAY_PAUSE_MS` so the script can carry on.
+const RUNAWAY_BLOCKS: usize = 8;
+const RUNAWAY_WINDOW_MS: u64 = 20_000;
+const RUNAWAY_PAUSE_MS: u64 = 120_000;
 
 /// Verified GTA VI 1.0.2.1 AI combat task type IDs (see `viper_layout::game`):
 /// `CTaskThreatResponse` (autonomous AI combat AND scripted `TASK_COMBAT_PED`).
@@ -431,6 +443,10 @@ struct SpawnTracker {
     acted_peds: BTreeSet<EntityKey>,
     blocked_count: u64,
     last_notify_ms: u64,
+    /// When the recent blocks happened (for the runaway brake).
+    recent_block_ms: Vec<u64>,
+    /// Blocking is paused until then (a script kept spawning the same kind of ped).
+    paused_until_ms: u64,
 }
 
 impl SpawnTracker {
@@ -444,7 +460,28 @@ impl SpawnTracker {
             acted_peds: BTreeSet::new(),
             blocked_count: 0,
             last_notify_ms: 0,
+            recent_block_ms: Vec::new(),
+            paused_until_ms: 0,
         }
+    }
+
+    /// Whether blocking is paused by the runaway brake.
+    fn is_paused(&self, now_ms: u64) -> bool {
+        now_ms < self.paused_until_ms
+    }
+
+    /// Counts a block for the runaway brake. Returns `true` when this block tripped it (blocking
+    /// is now paused for `RUNAWAY_PAUSE_MS`).
+    fn note_block(&mut self, now_ms: u64) -> bool {
+        self.recent_block_ms.retain(|&t| now_ms.saturating_sub(t) <= RUNAWAY_WINDOW_MS);
+        self.recent_block_ms.push(now_ms);
+        if self.recent_block_ms.len() >= RUNAWAY_BLOCKS {
+            self.recent_block_ms.clear();
+            self.paused_until_ms = now_ms.saturating_add(RUNAWAY_PAUSE_MS);
+            self.recent_close_spawns.clear();
+            return true;
+        }
+        false
     }
 
     /// Triggers a fresh grace window (e.g. when the user enables Block Close Spawns).
@@ -591,6 +628,10 @@ struct ScanStats {
     ai_combat: usize,
     mission_hostile: usize,
     group_propagated: usize,
+    mission_peds: usize,
+    runaway_tripped: bool,
+    mission_active: bool,
+    exempt_spawns: usize,
     blocked_spawns: usize,
     scanned_peds: usize,
 }
@@ -685,6 +726,25 @@ fn ped_relationship_between(
     a.handle(ped_a).handle(ped_b);
     // SAFETY: verified GTA VI 1.0.2.1 `GET_RELATIONSHIP_BETWEEN_PEDS(Handle, Handle) -> u32`.
     unsafe { g.call_by_hash(NATIVE_GET_RELATIONSHIP_BETWEEN_PEDS, &a, 1) }.map(|r| r.u32())
+}
+
+/// Whether a mission is running (the game's own mission flag); `None` if the command isn't found.
+fn mission_flag(g: &Game<'_>) -> Option<bool> {
+    // SAFETY: GTA VI 1.0.2.1 `GET_MISSION_FLAG() -> bool` (no arguments).
+    unsafe { g.call_by_hash(NATIVE_GET_MISSION_FLAG, &Args::new(), 1) }.map(|r| r.bool())
+}
+
+/// Close-spawn blocking never touches a ped a running mission owns: the mission may need it
+/// (to kill it, follow it or count it) to carry on.
+#[inline]
+fn spawn_block_exempt(mission_active: bool, script_owned: bool) -> bool {
+    mission_active && script_owned
+}
+
+/// A ped a running mission owns that is not on the player's side, in either direction.
+#[inline]
+fn is_mission_opponent(mission_active: bool, script_owned: bool, rel_to_player: Option<u32>, rel_from_player: Option<u32>) -> bool {
+    mission_active && script_owned && !is_player_ally(rel_to_player) && !is_player_ally(rel_from_player)
 }
 
 fn ped_relationship_to_player(
@@ -797,6 +857,9 @@ struct State {
     overlay_load_failed: bool,
     overlay_visible: bool,
     frame_buf: String,
+    /// Last mission flag read (`Some(None)`: the command wasn't found), for the log.
+    last_mission_flag: Option<Option<bool>>,
+    last_summary_log_ms: u64,
 }
 
 impl State {
@@ -835,6 +898,8 @@ impl State {
             overlay_load_failed: false,
             overlay_visible: false,
             frame_buf: String::with_capacity(1024),
+            last_mission_flag: None,
+            last_summary_log_ms: 0,
         }
     }
 
@@ -1054,7 +1119,9 @@ impl State {
         key: EntityKey,
         model_hash: u64,
         rel_to_player: Option<u32>,
+        rel_from_player: Option<u32>,
         is_mission: bool,
+        mission_active: bool,
         game_time_ms: u32,
         stats: &mut ScanStats,
     ) -> Option<(TargetKind, bool)> {
@@ -1089,7 +1156,9 @@ impl State {
         // 4. Relationship-group hostility (`4 = Dislike`, `5 = Hate` towards player):
         // Catches mission enemies (camping spots, ambushes), building-spawned gang reinforcements,
         // and territorial guards the moment they spawn — regardless of ped model or drawn weapon!
-        if is_hostile_rel(rel_to_player) {
+        // Both directions: missions often set how the player's group treats the enemies'
+        // group, not the other way round.
+        if is_hostile_rel(rel_to_player) || is_hostile_rel(rel_from_player) {
             stats.hostile_rel += 1;
             if is_mission {
                 stats.mission_hostile += 1;
@@ -1128,6 +1197,15 @@ impl State {
             return Some((TargetKind::Hostile, is_mission));
         }
 
+        // 7. While a mission runs: every ped the mission owns that is not on the player's side.
+        // Mission enemies often get their weapons and hostility only when the fight starts, so
+        // nothing above sees them before that.
+        if is_mission_opponent(mission_active, is_mission, rel_to_player, rel_from_player) {
+            stats.mission_hostile += 1;
+            stats.mission_peds += 1;
+            return Some((TargetKind::Hostile, false));
+        }
+
         None
     }
 
@@ -1162,6 +1240,17 @@ impl State {
         let now_ms = g.now_ms();
         let game_time_ms = viper::commands::game_timer(g);
 
+        let flag = mission_flag(g);
+        let mission_active = flag.unwrap_or(false);
+        stats.mission_active = mission_active;
+        if self.last_mission_flag != Some(flag) {
+            self.last_mission_flag = Some(flag);
+            match flag {
+                Some(on) => viper::log!("enemy-marker v0.2.6: mission running = {on}"),
+                None => viper::log!("enemy-marker v0.2.6: GET_MISSION_FLAG not found; mission peds are not exempt from Block Close Spawns"),
+            }
+        }
+        let block_paused = self.spawn_tracker.is_paused(now_ms);
         let in_grace = if block_mode.is_enabled() {
             self.spawn_tracker.begin_scan(now_ms, my_pos)
         } else {
@@ -1227,7 +1316,7 @@ impl State {
 
             // Always observe into SpawnTracker across the full 200m seed bubble so pre-existing
             // peds you walk toward are already known before entering `block_radius`.
-            let is_fresh_close = if block_mode.is_enabled() {
+            let fresh_close = if block_mode.is_enabled() {
                 let cur_health = ped
                     .entity()
                     .health()
@@ -1245,6 +1334,14 @@ impl State {
                 false
             };
 
+            // Peds a running mission owns are never blocked, and nothing is while the runaway
+            // brake holds.
+            let script_owned = !ped.is_ambient().unwrap_or(true);
+            let is_fresh_close = fresh_close && !block_paused && !spawn_block_exempt(mission_active, script_owned);
+            if fresh_close && !is_fresh_close {
+                stats.exempt_spawns += 1;
+            }
+
             if distance > classify_radius {
                 continue;
             }
@@ -1253,6 +1350,7 @@ impl State {
             let model_hash = ped.model().map(|m| m.hash()).unwrap_or(0);
             let ped_handle = ped.handle().unwrap_or(ScriptHandle::NONE);
             let rel_to_player = ped_relationship_to_player(g, ped_handle, player_handle);
+            let rel_from_player = ped_relationship_between(g, player_handle, ped_handle);
 
             // Use verified `IS_PED_HUMAN` so newly-spawned or unarmed human enemies without a
             // weapon manager yet are NEVER misrouted into the animal pass!
@@ -1270,8 +1368,8 @@ impl State {
                 continue;
             }
 
-            let is_ambient = ped.is_ambient().unwrap_or(true);
-            let is_mission = !is_ambient;
+            let is_ambient = !script_owned;
+            let is_mission = script_owned;
             let veh_addr = ped.vehicle().ok().flatten().map(|v| v.address());
 
             let Some((kind, is_group_seed)) = self.classify_human_ped(
@@ -1281,7 +1379,9 @@ impl State {
                 key,
                 model_hash,
                 rel_to_player,
+                rel_from_player,
                 is_mission,
+                mission_active,
                 game_time_ms,
                 &mut stats,
             ) else {
@@ -1322,6 +1422,9 @@ impl State {
             {
                 self.spawn_tracker.mark_acted(key);
                 stats.blocked_spawns += 1;
+                if self.spawn_tracker.note_block(now_ms) {
+                    stats.runaway_tripped = true;
+                }
                 continue;
             }
 
@@ -1381,6 +1484,9 @@ impl State {
                 {
                     self.spawn_tracker.mark_acted(u.key);
                     stats.blocked_spawns += 1;
+                    if self.spawn_tracker.note_block(now_ms) {
+                        stats.runaway_tripped = true;
+                    }
                     continue;
                 }
 
@@ -1412,6 +1518,7 @@ impl State {
                 let is_known_dog = is_any_dog_model(a.model_hash);
                 let is_guard_breed = is_guard_dog_model(a.model_hash);
                 let is_mission = !a.ped.is_ambient().unwrap_or(true);
+                let a_fresh = a.is_fresh_close;
                 let near_threat = threat_positions
                     .iter()
                     .any(|&tp| tp.distance(a.pos) <= GUARD_DOG_THREAT_RADIUS);
@@ -1449,13 +1556,16 @@ impl State {
                         self.confirmed_dogs.insert(a.key);
                     }
 
-                    if a.is_fresh_close
+                    if a_fresh
                         && !is_player_ally(a.rel_to_player)
                         && self.should_block_kind(TargetKind::Dog)
                         && execute_spawn_block(&a.ped, a.pos, block_mode)
                     {
                         self.spawn_tracker.mark_acted(a.key);
                         stats.blocked_spawns += 1;
+                        if self.spawn_tracker.note_block(now_ms) {
+                            stats.runaway_tripped = true;
+                        }
                         continue;
                     }
 
@@ -1475,10 +1585,14 @@ impl State {
             }
         }
 
+        if stats.runaway_tripped {
+            viper::log!("enemy-marker v0.2.6: {RUNAWAY_BLOCKS} blocks in {}s, Block Close Spawns paused for {}s", RUNAWAY_WINDOW_MS / 1000, RUNAWAY_PAUSE_MS / 1000);
+            let _ = g.notify("Block Close Spawns paused for 2 min: something keeps spawning enemies here (a mission may need them)");
+        }
         if stats.blocked_spawns > 0 {
             let total_blocked = self.spawn_tracker.blocked_count;
             viper::log!(
-                "enemy-marker v0.2.3: blocked {} close ambush spawn(s) via {} within {:.0}m (total={})",
+                "enemy-marker v0.2.6: blocked {} close ambush spawn(s) via {} within {:.0}m (total={})",
                 stats.blocked_spawns,
                 block_mode.label(),
                 block_radius,
@@ -1515,6 +1629,26 @@ impl State {
             }
 
             self.sync_blips_with_peds(g, &candidates);
+        }
+
+        // A short summary in the mod's log every 10 s, for bug reports.
+        if now_ms.saturating_sub(self.last_summary_log_ms) >= 10_000 {
+            self.last_summary_log_ms = now_ms;
+            viper::log!(
+                "enemy-marker v0.2.6: scan: peds={} enemies={} cops={} gangs={} dogs={} hostile_rel={} combat={} mission_peds={} mission={} blocked={} exempt={} paused={}",
+                stats.scanned_peds,
+                stats.hostile,
+                stats.cop,
+                stats.gang,
+                stats.dog,
+                stats.hostile_rel,
+                stats.ai_combat,
+                stats.mission_peds,
+                mission_active,
+                stats.blocked_spawns,
+                stats.exempt_spawns,
+                block_paused
+            );
         }
 
         // Prune dead/despawned entries from sticky confirmed sets & distant/dead entries from SpawnTracker.
@@ -1811,7 +1945,7 @@ impl State {
 
         let range = self.scan_range();
         viper::log!(
-            "enemy-marker v0.2.3: marked {} enemies, {} cops, {} gangs, {} dogs in {:.0}m (scanned={}, hostile_rel={}, ai_combat={}, mission_hostile={}, group_propagated={}, blocked={})",
+            "enemy-marker v0.2.6: marked {} enemies, {} cops, {} gangs, {} dogs in {:.0}m (scanned={}, hostile_rel={}, ai_combat={}, mission_hostile={}, group_propagated={}, mission_peds={}, exempt={}, mission={}, blocked={})",
             n_hostile,
             n_cop,
             n_gang,
@@ -1822,6 +1956,9 @@ impl State {
             stats.ai_combat,
             stats.mission_hostile,
             stats.group_propagated,
+            stats.mission_peds,
+            stats.exempt_spawns,
+            stats.mission_active,
             stats.blocked_spawns
         );
         if total == 0 {
@@ -2071,7 +2208,7 @@ impl EnemyMarkerMenu {
                 .description("Duration for 'Mark Enemies Now': 1 min -> 3 min -> 5 min -> Until Cleared"),
             Row::toggle("Mark Hostile Enemies", st.mark_hostiles)
                 .detail(format!("{n_hostile}"))
-                .description("Mark hostile-relationship, mission, combat & armed enemies — drawn OR holstered (Red)"),
+                .description("Mark hostile, combat & armed enemies, and during a mission every mission ped that isn't on your side (Red)"),
             Row::toggle("Mark Cops / LEO", st.mark_cops)
                 .detail(format!("{n_cop}"))
                 .description("Mark police, sheriff, SWAT, rangers, security & military units (Blue)"),
@@ -2088,7 +2225,7 @@ impl EnemyMarkerMenu {
             Row::action("Block Close Spawns")
                 .detail(st.spawn_block_mode.label())
                 .description(
-                    "Anti-ambush: block brand-new hostile reinforcements popping in nearby (Off -> Despawn (Remove) -> Auto-Neutralize)"
+                    "Anti-ambush: block new hostile pop-ins nearby (Off -> Despawn -> Auto-Neutralize). Never touches a running mission's peds; pauses 2 min if spawns keep coming"
                 ),
             Row::action("Block Spawn Radius")
                 .detail(format!("{:.0}m", st.block_radius()))
@@ -2408,7 +2545,7 @@ fn register(m: &mut Mod) {
                 let player_pos = g.player().ok().and_then(|p| p.position().ok());
                 st.spawn_tracker.begin_grace(now, player_pos);
                 viper::log!(
-                    "enemy-marker v0.2.3: Block Close Spawns autoloaded (mode={}, radius={:.0}m)",
+                    "enemy-marker v0.2.6: Block Close Spawns autoloaded (mode={}, radius={:.0}m)",
                     st.spawn_block_mode.label(),
                     st.block_radius()
                 );
@@ -2419,7 +2556,7 @@ fn register(m: &mut Mod) {
                 if st.auto_mark {
                     st.render_overhead_markers(g);
                     viper::log!(
-                        "enemy-marker v0.2.3: Auto-Mark Always autoloaded (range={:.0}m)",
+                        "enemy-marker v0.2.6: Auto-Mark Always autoloaded (range={:.0}m)",
                         st.scan_range()
                     );
                 }
@@ -2635,6 +2772,41 @@ mod tests {
         assert!(!tracker.observe_ped(boosted_ped, 10.0, 185.0, 30.0, 5_800, false));
         assert!(!tracker.recent_close_spawns.contains_key(&boosted_ped));
         assert!(tracker.known_peds.contains_key(&boosted_ped));
+    }
+
+    #[test]
+    fn mission_peds_are_never_blocked_and_are_marked_unless_allies() {
+        // Blocking: a running mission's own peds are exempt; ambient peds and script peds outside
+        // a mission (gang stash reinforcements) are not.
+        assert!(spawn_block_exempt(true, true));
+        assert!(!spawn_block_exempt(true, false));
+        assert!(!spawn_block_exempt(false, true));
+        // Marking: mission-owned, not an ally in either direction.
+        assert!(is_mission_opponent(true, true, Some(3), Some(3)));
+        assert!(is_mission_opponent(true, true, None, None));
+        assert!(!is_mission_opponent(true, true, Some(REL_LIKE), Some(3)));
+        assert!(!is_mission_opponent(true, true, Some(3), Some(REL_COMPANION)));
+        assert!(!is_mission_opponent(false, true, Some(3), Some(3)));
+        assert!(!is_mission_opponent(true, false, Some(3), Some(3)));
+    }
+
+    #[test]
+    fn runaway_brake_pauses_blocking_after_repeated_blocks() {
+        let mut t = SpawnTracker::new();
+        let mut now = 10_000;
+        for i in 0..RUNAWAY_BLOCKS - 1 {
+            assert!(!t.note_block(now), "tripped early at {i}");
+            now += 1_000;
+        }
+        assert!(!t.is_paused(now));
+        assert!(t.note_block(now));
+        assert!(t.is_paused(now + RUNAWAY_PAUSE_MS - 1));
+        assert!(!t.is_paused(now + RUNAWAY_PAUSE_MS));
+        // Blocks spread wider than the window never trip it.
+        let mut t = SpawnTracker::new();
+        for i in 0..(RUNAWAY_BLOCKS as u64 * 3) {
+            assert!(!t.note_block(i * (RUNAWAY_WINDOW_MS / 2)));
+        }
     }
 
     #[test]

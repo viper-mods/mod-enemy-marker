@@ -1,7 +1,7 @@
 [package]
 name = "viper-enemy-marker"
 description = "Marks nearby hostile enemies, cops/LEO, gang members, and guard/K9 attack dogs with color-coded minimap blips and universal 3D-projected Scaleform overhead markers, with hostile-group propagation, anti-ambush close-spawn blocker, timed pulse scans, Auto-Mark Always (autoload), and rebindable hotkeys."
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
