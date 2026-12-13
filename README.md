@@ -26,3 +26,7 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **NymphOoManiac | Matthias** (`@nymphoomaniac`, [Discord](https://discord.com/users/389491576524767233)) — original mod request & playtesting
